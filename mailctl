@@ -27,7 +27,7 @@ use Socket         qw(inet_aton inet_ntoa);
 use JSON::PP       qw(decode_json);
 use Time::Piece;   # core з 5.10; лише щоб розібрати дату збірки образу
 
-our $PROJECT_VERSION = '1.20.1';
+our $PROJECT_VERSION = '1.20.2';
 
 my $root       = do { my $p = abs_path($0); require File::Basename; File::Basename::dirname($p) };
 my $groups_dir = "$root/groups";
@@ -1825,7 +1825,14 @@ my @health_probes = (
     # проба відрізняє «не слухає» від «проксі не доїхав»: nginx живе
     # ПОЗА групою, і при здоровому Roundcube винен був би він.
     [ 'roundcube',      80, 'вебмейл'            ],
-    [ 'postgrey',    10023, 'greylisting — вимкнений у цій групі', 'opt' ],
+    # Четвертим елементом — 'opt': проба показується, але НЕ вважається
+    # збоєм. Тут це лише ДЕФОЛТ таблиці: postgrey давно працює, і що
+    # саме показати, вирішує `effective_probes` за `GREYLIST` групи —
+    # при `yes` закритий 10023 стає найважливішим збоєм у всьому
+    # виводі (451 на ВСЮ пошту), при `no` — свідомо вимкненим
+    # сервісом. Отже цей текст у вивід не потрапляє НІКОЛИ; лишати
+    # його правдоподібним усе одно треба, бо читають і таблицю.
+    [ 'postgrey',    10023, 'greylisting (текст задає effective_probes)', 'opt' ],
     # Пара postfix+dovecot ділить netns, тому loopback.
     [ '127.0.0.1',      24, 'LMTP у Dovecot'     ],
     [ '127.0.0.1',   12345, 'SASL-auth у Dovecot' ],

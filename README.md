@@ -615,10 +615,16 @@ With `unbound` on the host, point `/etc/resolv.conf` at a real address of
 the host. Docker replaces `127.0.0.1` with `8.8.8.8` inside containers.
 Allow the Docker networks in `access-control`, then `reload` the group.
 
+A resolver of your own that **forwards** everything to another one is not
+enough: the lists see the address of the other resolver. If your DNS must
+go through a filtering resolver (national, corporate or your provider's),
+see [The mail stack behind a filtering DNS](docs/filtering-dns.md).
+
 ## Troubleshooting
 
 **Start with `./mailctl health example.org`.** It checks every port, SQL
-map, process and certificate from the place where it is used. Then:
+map and process from the place where it is used. It does not check when
+certificates expire. Then:
 
 | Symptom | Look here |
 |---|---|
