@@ -1,0 +1,16 @@
+# Own additions to the postgrey client whitelist, shared by all groups.
+# The packaged /etc/postgrey/whitelist_clients is read as well.
+# A group can override this file with
+#   groups/<group>/postgrey-config/whitelist_clients.local
+#
+#   example.com                the domain and its subdomains (client rDNS)
+#   /^mail[0-9]+\.example\.net$/   a regular expression between slashes
+#   192.0.2.0/24               a network
+#   192.0.2.10                 one address
+#
+# Good candidates: a large sender that retries from a different /24, a
+# service that does not retry at all, and your own other mail nodes (a
+# backup MX handing its queue over). Being listed here only skips the
+# delay; it does not grant relaying.
+#
+# Apply with:  ./mailctl reload <group> postgrey
