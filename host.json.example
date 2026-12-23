@@ -1,0 +1,56 @@
+{
+  "//": [
+    "Networks of the HOST, shared by all groups on it.",
+    "Copy to host.json (git-ignored) and fill in.",
+    "",
+    "Object keys under \"networks\" (public, office, ...) are arbitrary",
+    "labels. ADDRESSES in group.env refers to them, and the Docker",
+    "network is named mailstack-<label>."
+  ],
+
+  "proxy": {
+    "//": [
+      "HOST address where the shared nginx publishes 80 and 443 for",
+      "webmail. Must be visible in `ip -4 addr` on the host. It is NOT a",
+      "group address: the host cannot see its own ipvlan/macvlan slaves.",
+      "WEBMAIL_FQDN of every group must resolve to this address."
+    ],
+    "bind": "198.51.100.10"
+  },
+
+  "networks": {
+    "public": {
+      "//": [
+        "A public prefix routed to this host. Each group takes one address.",
+        "driver: ipvlan | macvlan | bridge;  mode (ipvlan only): l2 | l3 | l3s.",
+        "gateway only reserves the address in IPAM when mode is l3.",
+        "",
+        "NOTE: groups on one shared network reach each other inside the",
+        "driver, bypassing the host's nftables. l3s sends that traffic",
+        "through netfilter; \"isolate\": true blocks it entirely. Neither",
+        "option has been tested in production."
+      ],
+      "driver":  "ipvlan",
+      "mode":    "l3",
+      "iface":   "eno1",
+      "subnet":  "203.0.113.80/28",
+      "gateway": "203.0.113.81"
+    },
+
+    "office": {
+      "//": [
+        "OPTIONAL - delete if not needed. A second, private address inside",
+        "an office broadcast domain. ipvlan l3 does not fit here: the",
+        "address has to answer ARP, so use macvlan (own MAC address) or",
+        "ipvlan with mode l2 (shares the parent's MAC).",
+        "vlan: 8 makes the parent eno1.8; omit it for an untagged network.",
+        "Docker creates the sub-interface itself."
+      ],
+      "driver":  "macvlan",
+      "iface":   "eno1",
+      "vlan":    8,
+      "subnet":  "192.168.50.0/24",
+      "gateway": "192.168.50.1"
+    }
+  }
+}

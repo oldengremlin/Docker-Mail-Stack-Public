@@ -1,0 +1,60 @@
+# Приклад vhost для однієї групи — ДОВІДКА про те, з чого цей файл
+# складається. Робочий vhost генерує `mailctl proxy attach <group>`: усі
+# три значення нижче виводяться з group.env механічно, тож копіювати цей
+# файл руками треба лише там, де групі потрібна нетипова конструкція
+# (інший upstream, кілька імен, своє кешування). Наявний <group>.conf
+# команда НЕ перезаписує, тож згенерований файл теж можна правити на
+# місці.
+#
+# Ім'я файлу довільне, аби з .conf: nginx вантажить із conf.d усе за
+# маскою *.conf, тому файл із суфіксом .example не підхоплюється.
+# Плейсхолдери:
+#   {GROUP}           — довільна мітка upstream-блоку, видима тільки тут;
+#   {INTERNAL_PREFIX} — рівно те, що в group.env цієї групи;
+#   {WEBMAIL_FQDN}    — ім'я, за яким користувачі відкривають вебмейл
+#                       (мусить збігатися з іменем у сертифікаті)
+#
+# Апстрим — статична адреса Roundcube у internal-мережі групи
+# ({INTERNAL_PREFIX}.50). Не голе ім'я `roundcube`: коли проксі
+# підключений до кількох груп, такий alias є в кожній.
+
+upstream {GROUP}_webmail {
+    server {INTERNAL_PREFIX}.50:80;
+}
+
+server {
+    listen 80;
+    server_name {WEBMAIL_FQDN};
+
+    # Якщо оберемо HTTP-01 через webroot — сюди складає виклики certbot.
+    location /.well-known/acme-challenge/ {
+        root /var/www/acme;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name {WEBMAIL_FQDN};
+
+    ssl_certificate     /etc/letsencrypt/live/{WEBMAIL_FQDN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{WEBMAIL_FQDN}/privkey.pem;
+
+    location / {
+        proxy_pass http://{GROUP}_webmail;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        # без цього Roundcube генеруватиме http:// посилання за https://
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # вкладення
+    client_max_body_size 25m;
+}
+
+# Опція в конфізі Roundcube, точну назву звірити з версією образу.
