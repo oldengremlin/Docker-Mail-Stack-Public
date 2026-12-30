@@ -27,7 +27,7 @@ use Socket         qw(inet_aton inet_ntoa);
 use JSON::PP       qw(decode_json);
 use Time::Piece;   # core з 5.10; лише щоб розібрати дату збірки образу
 
-our $PROJECT_VERSION = '1.20.2';
+our $PROJECT_VERSION = '1.22.3';
 
 my $root       = do { my $p = abs_path($0); require File::Basename; File::Basename::dirname($p) };
 my $groups_dir = "$root/groups";
@@ -363,6 +363,38 @@ mailctl <команда> [аргументи]
   generic test <group> <user@domain>
                            що віддасть САМ Postfix, разом із ланцюгом
                            ключів (адреса -> без +розширення -> @domain)
+
+  fetch list [<group>]     забирання пошти з ЗОВНІШНІХ скриньок
+  fetch add  <group> <мітка> --host= --user= --to= [--proto=IMAP|POP3]
+                           [--ssl=starttls|wrapper|none] [--port=N]
+                           [--folder=] [--cert-name=] [--ciphers=]
+                           [--with-delete] [--no-certcheck] [--replace]
+                           Лист проходить ВЕСЬ наш ланцюг (мілтери,
+                           policy, квоти).
+                           Пароль ЛИШЕ зі STDIN. --with-delete вимкнено
+                           за замовчуванням, хоч дефолт самого
+                           fetchmail протилежний
+  fetch set  <group> <мітка> [--with-delete|--no-delete] [--to=]
+                           [--proto=] [--ssl=] [--port=] [--folder=]
+                           [--cert-name=] [--ciphers=] [--certcheck|
+                           --no-certcheck]
+                           міняє НАЗВАНІ поля, решту лишає як є, пароль
+                           не питає. host і user тут не міняються —
+                           вони нерозривні з паролем
+  fetch del  <group> <мітка>
+  fetch test <group> [<мітка>] [-v] [--all]
+                           перевірка логіна й TLS БЕЗ наслідків:
+                           рахує пошту, не забираючи її
+  fetch run  <group> [<мітка>] [-v] [--all]   разовий прохід
+                           --all бере й ПРОЧИТАНУ пошту (дефолт — лише
+                           непрочитана). Разова опція для перенесення
+                           історії: при keep повторний запуск дасть
+                           дублі
+  fetch status [<group>]   коли кожне джерело востаннє відпрацювало
+                           УСПІШНО (чужий пароль можуть відкликати без
+                           нашого відома: буває, що провайдер
+                           відкликає його сам після кількох місяців
+                           простою)
 
   proxy up|down|ps         спільний nginx з усіма підключеними групами
   proxy reload             перечитати конфіги nginx (після правки vhost)
@@ -830,6 +862,29 @@ sub validate {
                    "зламали б SQL, останні два — DSN вигляду ",
                    "mysql://user:pass\@host/db, і обидва мовчки");
 
+    # ── Чужі креденшали (fetch) ──
+    # Файл із паролями до СТОРОННІХ скриньок. Перевірка саме у validate(), а
+    # не лише там, де файл читають: інакше криві права вилізли б рівно в
+    # момент проходу, тобто вночі з таймера й без свідків.
+    for my $f (qw(fetch.json)) {
+        my $path = "$groups_dir/$g/$f";
+        next unless -f $path;
+        my $m = (stat $path)[2] & 07777;
+        $m == 0600
+            or $need->(sprintf "[%s] %s має права %04o, потрібно 0600: у "
+                             . "ньому паролі до ЧУЖИХ скриньок. chmod 600 %s",
+                               $g, $path, $m, $path);
+        # Валідність JSON теж тут: зламаний файл інакше впаде всередині
+        # команди, коли контейнер уже запущено.
+        if (open my $fh, '<', $path) {
+            local $/;
+            my $raw = <$fh>;
+            close $fh;
+            eval { decode_json($raw); 1 }
+                or $need->("[$g] $path — не валідний JSON");
+        }
+    }
+
     # ── Вебмейл ──
     # des_key шифрує IMAP-пароль у сесії. Без нього образ генерує ключ
     # САМ при кожному створенні контейнера (бо /var/www/html не на
@@ -874,6 +929,15 @@ sub validate {
                    "працюють як задумано, через публічний (8.8.8.8 і ",
                    "подібні) Spamhaus відповідає відмовою, яка виглядає ",
                    "як «занесено»";
+
+    # Довірені вузли в ланцюгу Received. Формат той самий, що в
+    # MYNETWORKS, зміст інший: не «кому дозволено релей», а «чиїм
+    # заголовкам Received віримо». Перевіряється тією ж функцією, бо
+    # друга копія розбору CIDR розійшлася б мовчки.
+    check_net_list($g, 'SA_TRUSTED_NETWORKS', $e->{SA_TRUSTED_NETWORKS},
+        'це означало б довіряти заголовкам Received усього світу, '
+      . 'тобто вимкнути перевірку відправника як клас')
+        if length($e->{SA_TRUSTED_NETWORKS} // '');
 
     my $grey = $e->{GREYLIST} // 'yes';
     $grey =~ /^(?:yes|no|true|false|1|0)$/
@@ -1499,7 +1563,7 @@ sub image_services {
 # Образи, які НЕ є сервісами стеку: їх запускають одноразово, і в
 # _template/docker-compose.yml їх немає. Тому `up`/`reload` по них
 # працювати не можуть — compose сказав би «no such service».
-my %oneshot_image = (certbot => 1);
+my %oneshot_image = (certbot => 1, fetchmail => 1);
 
 # Сервіси, які справді живуть у шаблоні. Саме цей список потрібен
 # `up` і `reload`; `build` і далі збирає ВСЕ з _images/.
@@ -1687,7 +1751,8 @@ my %config_service = (
         mount  => '/etc/spamassassin/config',
         shared => '/etc/spamassassin/shared',
         env   => [qw(MYSQL_HOST SA_DB SA_DB_USER SA_DB_PASSWORD
-                     POSTMASTER_ADDRESS MYNETWORKS SA_DNSBL)],
+                     POSTMASTER_ADDRESS MYNETWORKS SA_DNSBL
+                     SA_TRUSTED_NETWORKS)],
         # До БД `spamassassin --lint` не ходить — він лише розбирає
         # конфіги й компілює правила. Тому, на відміну від opendkim,
         # піднятої групи тут не потрібно.
@@ -1744,6 +1809,7 @@ sub cmd_config {
         SA_DB_USER         => $c->{env}{SA_DB_USER}          // 'spamd',
         SA_DB_PASSWORD     => $c->{env}{SA_DB_PASSWORD}      // '',
         SA_DNSBL           => $c->{env}{SA_DNSBL}            // 'yes',
+        SA_TRUSTED_NETWORKS => $c->{env}{SA_TRUSTED_NETWORKS}  // '',
         # Дефолти ТІ САМІ, що в _template/docker-compose.yml. Вони
         # потрібні саме тут, бо одноразовий `docker run` йде БЕЗ
         # compose, тобто форма `${VAR:-дефолт}` до нього не доходить
@@ -3106,7 +3172,7 @@ sub health_once {
     # помилки.
     say '';
     say '── sieve: запас по redirect ──';
-    my ($clear_eff, $ssl_eff, $quota_eff);
+    my ($clear_eff, $ssl_eff, $quota_eff, $quota_root);
     my $dc = "$c->{name}-dovecot";
     if (!container_running($dc)) {
         say '  --   контейнер dovecot не запущений, перевірити нічого';
@@ -3122,7 +3188,13 @@ lim=$(doveconf -h sieve_max_redirects 2>/dev/null)
 echo "LIMIT|$lim"
 echo "CLEAR|$(doveconf -h auth_allow_cleartext 2>/dev/null)"
 echo "SSL|$(doveconf -h ssl 2>/dev/null)"
+# Ліміт читається з ГЛОБАЛЬНОГО параметра, тією самою формою, якою його
+# перевіряє entrypoint перед exec.
 echo "QUOTA|$(doveconf -h quota_storage_size 2>/dev/null | tr -d ' ')"
+# Окремо — чи існує quota root. Без блоку глобальний розмір нікуди не
+# застосовується, тобто ліміт стоїть і не діє МОВЧКИ. Два поля, бо
+# стани різні: немає параметра — не опитано, немає блоку — не діє.
+echo "QROOT|$(doveconf -n 2>/dev/null | grep -c '^quota "User quota" {')"
 
 # $1=користувач $2=скрипт $3=глибина $4=вже пройдені (захист від циклу)
 sum_redirects() {
@@ -3161,6 +3233,7 @@ SH
             ($clear_eff) = $out =~ /^CLEAR\|(\S*)$/m;
             ($ssl_eff)   = $out =~ /^SSL\|(\S*)$/m;
             ($quota_eff) = $out =~ /^QUOTA\|(\S*)$/m;
+            ($quota_root) = $out =~ /^QROOT\|(\d+)$/m;
             my ($lim) = $out =~ /^LIMIT\|(\d+)$/m;
             if (!$lim) {
                 say '  ЗБІЙ — doveconf не віддав sieve_max_redirects';
@@ -3236,7 +3309,7 @@ SH
     say '';
     say '── квоти (ліміт обсягу скриньки) ──';
     if (!defined $quota_eff || $quota_eff eq '') {
-        say '  --   не опитано (dovecot не відповів або блоку quota немає)';
+        say '  --   не опитано (dovecot не відповів)';
     }
     elsif ($quota_eff eq 'unlimited') {
         say '  ok   на скриньку за замовчуванням: БЕЗЛІМІТ (QUOTA_DEFAULT=0)';
@@ -3247,6 +3320,17 @@ SH
             ? sprintf('  ok   на скриньку за замовчуванням: %s МіБ (%.1f ГіБ)',
                       $mb, $mb / 1024)
             : "  ok   на скриньку за замовчуванням: $quota_eff";
+    }
+
+    # Ліміт без quota root нікуди не застосовується, і це найтихіший із
+    # станів: `doveconf` чистий, значення на місці, квота не діє. Сам
+    # entrypoint такий конфіг до exec не пускає, тож тут це означає, що
+    # блок прибрали вже на живому конфізі — перекриттям групи.
+    if (defined $quota_root && $quota_root == 0
+        && defined $quota_eff && $quota_eff ne '' && $quota_eff ne 'unlimited') {
+        say '  ЗБІЙ ліміт заданий, а блоку quota "User quota" немає —';
+        say '       quota root не створюється, ліміт НЕ діє';
+        $ok = 0;
     }
 
     my $pf_ctr = "$c->{name}-postfix";
@@ -4139,6 +4223,55 @@ SH
         say "        Перевіряти: docker exec <сусід>-postfix getent hosts $hfqdn";
     }
 
+    # ── 13. Зовнішні джерела пошти (fetch) ───────────────────────────
+    #
+    # Чому це взагалі в health, а не лише в `fetch status`: пароль до чужої
+    # скриньки нам не належить. Його змінять, відкличуть або він застаріє сам,
+    # і скринька МОВЧКИ перестане наповнюватись.
+    #
+    # Поріг у добах, а не «збій/не збій за кодом»: відсутність нової
+    # пошти — не подія, тож єдине, що можна виміряти, це давність
+    # останнього УСПІШНОГО проходу.
+    my $fsrcs = eval { fetch_load($c->{dir}) } // {};
+    if (%$fsrcs) {
+        say '';
+        say '── зовнішні джерела пошти (fetch) ──';
+        my $last = fetch_last_ok($c);
+        my $now  = time;
+        for my $lbl (sort keys %$fsrcs) {
+            my $src = $fsrcs->{$lbl};
+            my $t   = $last->{$lbl};
+            unless (defined $t) {
+                printf "  %-5s %-12s успішних проходів НЕ БУЛО\n", 'УВАГА', $lbl;
+                say '        Якщо джерело щойно додане — це норма: зробити';
+                say "        ./mailctl fetch test $c->{dir} $lbl";
+                next;
+            }
+            my $age;
+            if ($t =~ /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)Z$/) {
+                my $e = eval { Time::Piece->strptime("$1-$2-$3T$4:$5:$6",
+                                                     '%Y-%m-%dT%H:%M:%S')->epoch };
+                $age = int(($now - $e) / 86400) if defined $e;
+            }
+            if (!defined $age) {
+                printf "  %-5s %-12s мітка часу '%s' не розібралась\n",
+                       'УВАГА', $lbl, $t;
+            }
+            elsif ($age >= 7) {
+                printf "  %-5s %-12s останній успішний прохід %d діб тому (%s)\n",
+                       'ЗБІЙ', $lbl, $age, $t;
+                say '        Найімовірніше: чужий пароль відкликано або змінено,';
+                say '        або таймер на хості не працює. Перевірити причину:';
+                say "        ./mailctl fetch test $c->{dir} $lbl";
+                $ok = 0;
+            }
+            else {
+                printf "  ok    %-12s %s (%d діб тому)%s\n", $lbl, $t, $age,
+                       ($src->{delete} ? ', видаляє з джерела' : '');
+            }
+        }
+    }
+
     return ($ok, $young);
 }
 
@@ -4945,6 +5078,63 @@ sub cmd_detach {
     my $file = "$fragments/$c->{name}.yml";
     if (unlink $file) { say "прибрано $file" }
     else              { say "фрагмента $file не було" }
+}
+
+# ── ps ────────────────────────────────────────────────────────────────
+# `ps` без групи показує контейнери НАШОГО стеку, відсортовані за іменем,
+# а не весь хост разом із чужими проєктами.
+#
+# Критерій «наше» — ЛЕЙБЛ compose-проєкту, НЕ префікс імені. Regex по
+# `^<група>-` зловив би чуже, щойно хтось назве свій проєкт як нашу групу.
+# Лейбл ставить сам Compose, і він дорівнює тому, що ми передаємо в `-p`,
+# тобто GROUP_NAME.
+#
+# ДВА проходи, і другий не зайвий. Спершу з’ясовуємо ІМЕНА наших
+# контейнерів за лейблом, потім просимо `docker ps` саме про них.
+# Якби ми просто відфільтрували готову таблицю, ширину колонок Docker
+# порахував би на ПОВНОМУ наборі — і вивід поїхав би зайвими
+# пробілами по ширині найдовшого ЧУЖОГО образу.
+sub cmd_ps {
+    my @flags = @_;
+    my %ours = map { $_ => 1 } ('proxy',
+        map { read_env("$groups_dir/$_/group.env")->{GROUP_NAME} // $_ } list_groups_ready());
+
+    # Перший прохід завжди `-a`: інакше `ps -a` не знав би імен
+    # погашених контейнерів і показав би самі запущені.
+    my $raw = capture_quiet('docker', 'ps', '-a', '--format',
+        '{{.Names}} {{.Label "com.docker.compose.project"}}');
+    defined $raw
+        or die_msg "docker ps не відповів. Демон запущений? ",
+                   "Перевірка: docker info";
+
+    my @names;
+    for my $line (split /\n/, $raw) {
+        my ($name, $proj) = split ' ', $line;
+        next unless defined $name && defined $proj;
+        push @names, $name if $ours{$proj};
+    }
+
+    unless (@names) {
+        say 'контейнерів стеку на цьому хості немає.';
+        my @g = list_groups_ready();
+        say 'групи в репозиторії: ', (@g ? join(', ', @g) : 'жодної');
+        say 'підняти: ./mailctl up <група>';
+        return;
+    }
+
+    my $re = '^/?(' . join('|', map { my $n = $_; $n =~ s/\./\\./g; $n }
+                                sort @names) . ')$';
+    my $out = capture_quiet('docker', 'ps', @flags, '--filter', "name=$re");
+    defined $out
+        or die_msg "docker ps відмовив на другому проході. ",
+                   "Прапорець, якого `docker ps` не знає?";
+
+    my @rows = split /\n/, $out;
+    my $head = shift @rows;
+    say $head if defined $head;
+    say for map  { $_->[1] }
+            sort { $a->[0] cmp $b->[0] }
+            map  { [ (/(\S+)\s*$/ ? $1 : $_), $_ ] } @rows;
 }
 
 # ── логи ──────────────────────────────────────────────────────────────
@@ -6376,6 +6566,529 @@ sub policy_norm_domain {
     $d =~ s/^\.+//;
     $d =~ s/\.+$//;
     return $d;
+}
+
+# ── fetch: забирання пошти з ЗОВНІШНІХ скриньок ───────────────────────
+#
+# Лист забирається з чужого сервера й інжектується в наш SMTP на порт 25,
+# тобто проходить увесь ланцюг фільтрів: OpenDKIM, OpenDMARC, ClamAV,
+# SpamAssassin, recipient_policy, квоти.
+#
+# Джерела описані в groups/<g>/fetch.json. Чому файл, а не БД: там
+# паролі до СТОРОННІХ сервісів, і таблиця з ними була б найчутливішим,
+# що взагалі є в базі, та ще й читав би її той, хто фетчить. Файл
+# 0600 поруч із acme.ini, під .gitignore.
+
+sub fetch_file { my ($g) = @_; return "$groups_dir/$g/fetch.json" }
+
+# Читання опису джерел. Порожній список, якщо файла немає — це
+# нормальний стан більшості груп, а не помилка.
+sub fetch_load {
+    my ($g) = @_;
+    my $f = fetch_file($g);
+    return {} unless -f $f;
+
+    # Права перевіряємо ДО читання: у файлі чужі паролі. Та сама
+    # перевірка, що для acme.ini.
+    my $mode = (stat $f)[2] & 07777;
+    $mode == 0600
+        or die_msg sprintf "[%s] %s має права %04o, потрібно 0600: "
+                         . "у ньому паролі до чужих скриньок. chmod 600 %s",
+                           $g, $f, $mode, $f;
+
+    open my $fh, '<', $f or die_msg "не можу прочитати $f: $!";
+    local $/;
+    my $raw = <$fh>;
+    close $fh;
+    my $h = eval { decode_json($raw) };
+    $h or die_msg "$f — не валідний JSON: $@";
+    ref $h eq 'HASH' or die_msg "$f мусить містити об'єкт {мітка: {...}}";
+    return $h;
+}
+
+# Запис. umask ДО створення, а не chmod після: між створенням і chmod
+# файл із чужим паролем існував би з правами за замовчуванням.
+sub fetch_store {
+    my ($g, $data) = @_;
+    my $f   = fetch_file($g);
+    my $tmp = "$f.tmp.$$";
+    my $old = umask 0177;
+    open my $fh, '>', $tmp or do { umask $old; die_msg "не можу записати $tmp: $!" };
+    print $fh JSON::PP->new->pretty->canonical->encode($data);
+    close $fh;
+    umask $old;
+    chmod 0600, $tmp;
+    rename $tmp, $f or die_msg "не можу перейменувати $tmp -> $f: $!";
+    return 1;
+}
+
+
+# Генерація .fetchmailrc для ОДНОГО джерела.
+#
+# Повертається рядком і йде в контейнер через STDIN — на диск хоста не
+# лягає ніколи, в аргументах `docker run` не з'являється, у
+# `docker inspect` не видно.
+# Значення в лапках для .fetchmailrc.
+#
+# Без цього пароль, у якому трапився апостроф або зворотний слеш,
+# розірвав би рядок конфігу — і збій виглядав би як «сервер не приймає
+# пароль», тобто вказував би не туди.
+sub fetch_q {
+    my ($v) = @_;
+    $v = '' unless defined $v;
+    $v =~ s/([\\'])/\\$1/g;
+    return $v;
+}
+
+sub fetch_rc {
+    my ($g, $label, $s, $c) = @_;
+
+    my $pf = ($c->{env}{INTERNAL_PREFIX} // '') . '.10';
+    my ($to_lp, $to_dom) = split_addr_key($s->{to}, 'адресу призначення');
+
+    my @l;
+    push @l, '# згенеровано mailctl, редагувати немає сенсу: перезаписується';
+    # Без bouncemail помилка доставки повертається СЕРВЕРУ (лист лишається
+    # там), а не перетворюється на лист комусь. Наш ClamAV відмовляє на DATA,
+    # і з bouncemail ми б склали баунс на (найімовірніше підроблену) зворотну
+    # адресу.
+    push @l, 'set no bouncemail';
+    push @l, 'set no spambounce';
+    push @l, 'set no syslog';
+
+    my @p;
+    push @p, "poll $s->{host}";
+    push @p, 'with proto ' . ($s->{proto} // 'IMAP');
+    push @p, "port $s->{port}" if $s->{port};
+    push @l, join(' ', @p);
+
+    push @l, "  user '" . fetch_q($s->{user}) . "' there";
+    push @l, "  password '" . fetch_q($s->{password}) . "'";
+    push @l, "  is '" . fetch_q($s->{to}) . "' here";
+    push @l, "  folder '" . fetch_q($s->{folder}) . "'"
+        if length($s->{folder} // '') && uc($s->{proto} // 'IMAP') eq 'IMAP';
+
+    # SSL. `ssl` — implicit TLS (wrapper mode, 993/995); без нього
+    # fetchmail пробує STARTTLS. `sslproto ''` — єдиний спосіб сказати
+    # «без шифрування взагалі», і він тут навмисно незручний.
+    my $ssl = lc($s->{ssl} // 'starttls');
+    if    ($ssl eq 'wrapper')  { push @l, '  ssl' }
+    elsif ($ssl eq 'none')     { push @l, "  sslproto ''" }
+    else {
+        # Для STARTTLS не пишемо нічого: дефолт fetchmail 6.4 вимагає STARTTLS і
+        # падає, якщо сервер його не запропонував.
+        push @l, '  # STARTTLS — дефолт fetchmail 6.4, обов’язковий';
+    }
+
+    if ($ssl ne 'none') {
+        if ($s->{certcheck} // 1) {
+            push @l, '  sslcertck';
+            push @l, "  sslcommonname '" . fetch_q($s->{certname}) . "'"
+                if length($s->{certname} // '');
+        }
+        else {
+            push @l, '  no sslcertck';
+        }
+    }
+
+    # ГОЛОВНА пастка чужого дефолту: у fetchmail дефолт — ВИДАЛЯТИ
+    # забране (nokeep). Наш дефолт протилежний, тож `keep` пишеться
+    # ЯВНО. Без цього рядка перший же прохід вичистив би чужу скриньку.
+    push @l, $s->{delete} ? '  nokeep' : '  keep';
+
+    # antispam -1 вимикає логіку «ці коди означають спам, лист можна
+    # видалити». Дефолтний перелік fetchmail містить 550 — тобто лист,
+    # відхилений НАШИМ ClamAV на DATA, зник би з джерела, не потрапивши
+    # нікуди. Разом із --with-delete це була б тиха втрата пошти.
+    push @l, '  antispam -1';
+    push @l, '  no rewrite';
+    # Порт ЯВНО, а не іменем сервісу: у debian:*-slim немає пакета
+    # netbase, тобто немає й /etc/services — getaddrinfo() не має де
+    # взяти «smtp», і падає з `Servname not supported for ai_socktype`,
+    # що звучить як проблема сокета, а не як брак файла. Саме 25, бо
+    # лише цей порт дає повний ланцюг мілтерів: на 587 і 465 коротший
+    # набір, а LMTP обходить їх як клас.
+    push @l, "  smtphost $pf/25";
+    push @l, "  smtpaddress $to_dom";
+
+    return join("\n", @l) . "\n";
+}
+
+# Запуск одноразового контейнера на ОДНЕ джерело.
+#
+# --network internal групи, бо інжекція йде на адресу postfix. Саме з
+# цієї адреси лист і мусить прийти: 127.0.0.1 виключений у
+# `spamass-milter -i`, SASL — у `-I`, а LMTP обходить мілтери як клас.
+# Тобто єдиний шлях, яким фетчена пошта справді сканується, — SMTP із
+# internal-адреси без автентифікації. Працює тому, що отримувач НАШ,
+# і релею для цього не треба.
+sub fetch_run_one {
+    my ($g, $label, $s, $c, $mode, @extra) = @_;
+    my $tag = $c->{env}{IMAGE_TAG} // 'trixie';
+
+    my @env = ('-e', "LABEL=$label", '-e', "MODE=$mode");
+    # Cipher list задається через OPENSSL_CONF, бо опції для нього в fetchmail
+    # немає взагалі. Потрібно це рівно там, де сервер пропонує DHE з коротким
+    # ключем (`dh key too small` на OpenSSL 3): якщо ECDHE там є, то
+    # `DEFAULT:!DH` — не послаблення, а вибір кращого шифру з наявних.
+    push @env, '-e', "OPENSSL_CIPHERS=$s->{ciphers}"
+        if length($s->{ciphers} // '');
+
+    my $rc = fetch_rc($g, $label, $s, $c);
+    return run_with_stdin($rc,
+        'docker', 'run', '--rm', '-i',
+        '--network', "$c->{name}_internal",
+        '-v', "$c->{name}_fetch-state:/state",
+        @env,
+        image_ref('fetchmail', $tag),
+        @extra);
+}
+
+# Коли кожне джерело востаннє відпрацювало УСПІШНО.
+#
+# Читається з тому, бо туди пише entrypoint. Без цієї мітки відкликаний на
+# тому боці пароль (великі служби відкликають його САМІ після кількох
+# місяців простою) не видно взагалі: скринька просто перестає
+# наповнюватись.
+sub fetch_last_ok {
+    my ($c) = @_;
+    my $tag = $c->{env}{IMAGE_TAG} // 'trixie';
+    my $out = capture_quiet(
+        'docker', 'run', '--rm', '--entrypoint', 'sh',
+        '-v', "$c->{name}_fetch-state:/state:ro",
+        image_ref('fetchmail', $tag), '-c',
+        'for f in /state/*.ok; do [ -e "$f" ] || continue; '
+      . 'printf "%s %s\n" "$(basename "$f" .ok)" "$(cat "$f")"; done');
+    my %ok;
+    for my $line (split /\n/, ($out // '')) {
+        $ok{$1} = $2 if $line =~ /^(\S+)\s+(\S+)$/;
+    }
+    return \%ok;
+}
+
+# Типовий порт: виводиться з протоколу й режиму TLS, щоб його не
+# доводилось пам'ятати. Зберігається ЯВНО — тоді `fetch list` показує
+# те саме, що піде в конфіг, і мовчазної зміни при оновленні fetchmail
+# не станеться.
+sub fetch_default_port {
+    my ($proto, $ssl) = @_;
+    my $wrap = (lc($ssl // '') eq 'wrapper');
+    return uc($proto) eq 'POP3' ? ($wrap ? 995 : 110)
+                                : ($wrap ? 993 : 143);
+}
+
+sub fetch_valid_label {
+    my ($l) = @_;
+    defined $l && length $l or die_msg 'вкажи мітку джерела';
+    $l =~ /^[a-z0-9][a-z0-9_-]{0,31}$/
+        or die_msg "мітка '$l' не годиться: малі літери, цифри, - і _, ",
+                   "до 32 символів, починається з літери або цифри.\n",
+                   "Вона стає іменем файла стану в томі, тому без пробілів ",
+                   "і слешів.";
+    return $l;
+}
+
+sub cmd_fetch {
+    my ($sub, @args) = @_;
+
+    if ($sub eq 'list') {
+        my @gs = @args ? (need_group(@args)) : list_groups_ready();
+        @gs or die_msg 'немає жодної налаштованої групи в groups/';
+        my $any = 0;
+        for my $g (@gs) {
+            my $srcs = fetch_load($g);
+            next unless %$srcs;
+            $any = 1;
+            say "[$g]";
+            # pad(), а не %-Ns: заголовки кирилицею, а printf рахує БАЙТИ.
+            say '  ' . pad('мітка', 12) . pad('джерело', 30)
+                     . pad('логін', 24) . pad('TLS', 9) . 'призначення';
+            for my $lbl (sort keys %$srcs) {
+                my $s = $srcs->{$lbl};
+                say '  ' . pad($lbl, 12)
+                         . pad(($s->{host} // '?') . ':' . ($s->{port} // '?'), 30)
+                         . pad($s->{user} // '?', 24)
+                         . pad($s->{ssl}  // 'starttls', 9)
+                         . ($s->{to} // '?')
+                         . ($s->{delete} ? '   [видаляє з джерела]' : '');
+            }
+        }
+        say 'джерел не налаштовано' unless $any;
+        return;
+    }
+
+    if ($sub eq 'add') {
+        my $g = need_group(@args);
+        shift @args;
+        my $label = fetch_valid_label(shift @args);
+        my $c = validate($g);
+
+        my %s = (proto => 'IMAP', ssl => 'starttls', folder => 'INBOX',
+                 delete => JSON::PP::false, certcheck => JSON::PP::true);
+        my %seen;
+        for my $a (@args) {
+            no_password_flag($a);
+            if    ($a =~ /^--host=(.+)$/)      { $s{host} = lc $1; $seen{host} = 1 }
+            elsif ($a =~ /^--user=(.+)$/)      { $s{user} = $1;    $seen{user} = 1 }
+            elsif ($a =~ /^--to=(.+)$/)        { $s{to}   = lc $1; $seen{to}   = 1 }
+            elsif ($a =~ /^--proto=(.+)$/)     { $s{proto} = uc $1 }
+            elsif ($a =~ /^--ssl=(.+)$/)       { $s{ssl}   = lc $1 }
+            elsif ($a =~ /^--port=(\d+)$/)     { $s{port}  = 0 + $1 }
+            elsif ($a =~ /^--folder=(.+)$/)    { $s{folder} = $1 }
+            elsif ($a =~ /^--cert-name=(.+)$/) { $s{certname} = lc $1 }
+            elsif ($a =~ /^--ciphers=(.+)$/)   { $s{ciphers}  = $1 }
+            elsif ($a eq '--with-delete')      { $s{delete} = JSON::PP::true }
+            elsif ($a eq '--no-certcheck')     { $s{certcheck} = JSON::PP::false }
+            elsif ($a eq '--replace')          { $s{_replace} = 1 }
+            else { die_msg "fetch add: невідомий ключ '$a'.\n",
+                           "Є --host= --user= --to= --proto= --ssl= --port= ",
+                           "--folder= --cert-name= --ciphers= --with-delete ",
+                           "--no-certcheck --replace" }
+        }
+        $seen{$_} or die_msg "fetch add: --$_= обов'язковий"
+            for qw(host user to);
+
+        $s{proto} =~ /^(IMAP|POP3)$/
+            or die_msg "fetch add: --proto= лише IMAP або POP3";
+        $s{ssl} =~ /^(starttls|wrapper|none)$/
+            or die_msg "fetch add: --ssl= лише starttls, wrapper або none";
+        if ($s{port}) {
+            $s{port} >= 1 && $s{port} <= 65535
+                or die_msg "fetch add: --port=$s{port} поза межами";
+        }
+        else { $s{port} = fetch_default_port($s{proto}, $s{ssl}) }
+
+        # Призначення — ПОВНА адреса: fetchmail підставляє її в конверт,
+        # і голий localpart тлумачився б відносно домену, якого в нього
+        # немає.
+        my ($lp, $dom) = split_addr_key($s{to}, 'адресу призначення');
+        length $lp or die_msg "fetch add: --to= мусить бути повною адресою, ",
+                              "не \@domain: лист кладеться у КОНКРЕТНУ скриньку";
+
+
+        my $srcs = fetch_load($g);
+        if (exists $srcs->{$label} && !$s{_replace}) {
+            die_msg "[$g] джерело '$label' уже є. Щоб замінити цілком — ",
+                    "--replace, щоб прибрати — ./mailctl fetch del $g $label";
+        }
+        delete $s{_replace};
+
+        if ($s{ssl} eq 'none') {
+            say STDERR "mailctl: УВАГА — --ssl=none: логін і ВСЯ пошта ",
+                       "підуть відкритим текстом через інтернет";
+        }
+        if (!$s{certcheck} && $s{ssl} ne 'none') {
+            say STDERR "mailctl: УВАГА — перевірку сертифіката вимкнено. ",
+                       "TLS тоді захищає від прослуховування й НЕ захищає ",
+                       "від підміни. Якщо сертифікат виданий на інше ім'я — ",
+                       "правильніше --cert-name=<те ім'я>, а не це.";
+        }
+
+        $s{password} = ask_password(0);
+
+        $srcs->{$label} = \%s;
+        fetch_store($g, $srcs);
+        say "[$g] джерело '$label' записано: $s{user} на $s{host}:$s{port} -> $s{to}";
+        say '  видалення з джерела: ' . ($s{delete} ? 'УВІМКНЕНО' : 'вимкнено (keep)');
+        say '';
+        say 'Далі — перевірка БЕЗ наслідків (рахує пошту, не забирає):';
+        say "  ./mailctl fetch test $g $label";
+        return;
+    }
+
+    if ($sub eq 'set') {
+        my $g = need_group(@args);
+        shift @args;
+        my $label = fetch_valid_label(shift @args);
+        my $c = validate($g);
+
+        my $srcs = fetch_load($g);
+        my $s = $srcs->{$label}
+            or die_msg "[$g] джерела '$label' немає. Є: ",
+                       (%$srcs ? join(', ', sort keys %$srcs) : 'жодного');
+
+        @args or die_msg "fetch set: нічого міняти. Є --to= --proto= ",
+                         "--ssl= --port= --folder= --cert-name= --ciphers= ",
+                         "--with-delete --no-delete --certcheck --no-certcheck";
+
+        # host, user і пароль тут НЕ міняються свідомо: вони нерозривні
+        # (інший логін — інший пароль), і зміна наосліп дала б джерело,
+        # яке виглядає налаштованим і не автентикується. Для них —
+        # `add --replace`, де пароль питають заново.
+        my %was = (delete => ($s->{delete} ? 1 : 0));
+        my @changed;
+        for my $a (@args) {
+            no_password_flag($a);
+            if    ($a =~ /^--(?:host|user)=/) {
+                die_msg "fetch set: $a не міняється тут — логін і пароль ",
+                        "нерозривні. Повністю: ./mailctl fetch add $g ",
+                        "$label ... --replace";
+            }
+            elsif ($a =~ /^--to=(.+)$/)        { $s->{to} = lc $1; push @changed, 'to' }
+            elsif ($a =~ /^--proto=(.+)$/)     { $s->{proto} = uc $1; push @changed, 'proto' }
+            elsif ($a =~ /^--ssl=(.+)$/)       { $s->{ssl}  = lc $1; push @changed, 'ssl' }
+            elsif ($a =~ /^--port=(\d+)$/)     { $s->{port} = 0 + $1; push @changed, 'port' }
+            elsif ($a =~ /^--folder=(.*)$/)    { $s->{folder} = $1; push @changed, 'folder' }
+            # Порожнє значення ПРИБИРАЄ поле: інакше помилково заданий
+            # --cert-name знімався б лише перестворенням джерела.
+            elsif ($a =~ /^--cert-name=(.*)$/) {
+                if (length $1) { $s->{certname} = lc $1 } else { delete $s->{certname} }
+                push @changed, 'cert-name';
+            }
+            elsif ($a =~ /^--ciphers=(.*)$/)   {
+                if (length $1) { $s->{ciphers} = $1 } else { delete $s->{ciphers} }
+                push @changed, 'ciphers';
+            }
+            elsif ($a eq '--with-delete')  { $s->{delete} = JSON::PP::true;  push @changed, 'delete' }
+            elsif ($a eq '--no-delete')    { $s->{delete} = JSON::PP::false; push @changed, 'delete' }
+            elsif ($a eq '--certcheck')    { $s->{certcheck} = JSON::PP::true;  push @changed, 'certcheck' }
+            elsif ($a eq '--no-certcheck') { $s->{certcheck} = JSON::PP::false; push @changed, 'certcheck' }
+            else { die_msg "fetch set: невідомий ключ '$a'.\n",
+                           "Є --to= --proto= --ssl= --port= --folder= ",
+                           "--cert-name= --ciphers= --with-delete --no-delete ",
+                           "--certcheck --no-certcheck" }
+        }
+
+        # Ті самі інваріанти, що в add: правка одного поля не має лишати
+        # джерело в стані, якого `add` не пустив би.
+        $s->{proto} =~ /^(IMAP|POP3)$/
+            or die_msg "fetch set: --proto= лише IMAP або POP3";
+        $s->{ssl} =~ /^(starttls|wrapper|none)$/
+            or die_msg "fetch set: --ssl= лише starttls, wrapper або none";
+        $s->{port} >= 1 && $s->{port} <= 65535
+            or die_msg "fetch set: --port=$s->{port} поза межами";
+        my ($lp) = split_addr_key($s->{to}, 'адресу призначення');
+        length $lp or die_msg "fetch set: --to= мусить бути повною адресою";
+
+        fetch_store($g, $srcs);
+        say "[$g] '$label' змінено: " . join(', ', @changed);
+        say "  $s->{user} на $s->{host}:$s->{port} -> $s->{to}";
+        say '  видалення з джерела: '
+          . ($s->{delete} ? 'УВІМКНЕНО' : 'вимкнено (keep)');
+
+        # Перехід keep -> nokeep незворотний для кожного наступного
+        # листа, тож наслідок називається ВГОЛОС, а не ховається в
+        # рядку стану вище.
+        if ($s->{delete} && !$was{delete}) {
+            say '';
+            say 'УВАГА: з цього моменту забраний лист ЗНИКАЄ з джерела.';
+            say '  Доставлений нами — зникне; відхилений нашим ланцюгом';
+            say '  (спам, вірус, тимчасова відмова) — лишиться на місці.';
+            say '  Стара пошта, вже позначена Seen, не чіпається взагалі:';
+            say '  щоб забрати й видалити її теж, потрібен окремий';
+            say "  ./mailctl fetch run $g $label --all";
+        }
+        return;
+    }
+
+    if ($sub eq 'del') {
+        my $g = need_group(@args);
+        shift @args;
+        my $label = fetch_valid_label(shift @args);
+        my $srcs = fetch_load($g);
+        exists $srcs->{$label}
+            or die_msg "[$g] джерела '$label' немає. Є: ",
+                       (%$srcs ? join(', ', sort keys %$srcs) : '(жодного)');
+        delete $srcs->{$label};
+        fetch_store($g, $srcs);
+        say "[$g] джерело '$label' прибрано з fetch.json";
+        say '  Стан (список забраних UID) лишився в томі: якщо колись ',
+            'додаси джерело під тією самою міткою, пошта не піде по колу.';
+        return;
+    }
+
+    if ($sub eq 'test' || $sub eq 'run') {
+        my $g = need_group(@args);
+        shift @args;
+        my @want = grep { !/^-/ } @args;
+        my @opt  = grep {  /^-/ } @args;
+        for my $o (@opt) {
+            $o =~ /^(-v|--verbose|-a|--all)$/
+                or die_msg "fetch $sub: невідомий ключ '$o'. Є -v, --all";
+        }
+        my $all = grep { /^(-a|--all)$/ } @opt;
+        my $c    = validate($g);
+        # Без цього відсутній образ виходить як `pull access denied` від
+        # docker, а наше повідомлення нижче списує це на чужий пароль —
+        # тобто діагностика веде рівно не туди.
+        warn_stale_images($c->{env}{IMAGE_TAG} // 'trixie', 'fetchmail');
+        my $srcs = fetch_load($g);
+        %$srcs or die_msg "[$g] джерел не налаштовано — ./mailctl fetch add";
+        @want = sort keys %$srcs unless @want;
+
+        my ($ok, $bad) = (0, 0);
+        for my $label (@want) {
+            my $s = $srcs->{$label}
+                or die_msg "[$g] джерела '$label' немає. Є: ",
+                           join(', ', sort keys %$srcs);
+            say "[$g] $label: " . ($sub eq 'test' ? 'перевірка' : 'прохід')
+              . " $s->{user} на $s->{host}:$s->{port}";
+            my $mode = $sub eq 'test' ? 'check' : 'run';
+            my @ex = grep { /^(-v|--verbose)$/ } @opt;
+            # --all РАЗОВИЙ і в json не пишеться, бо це опція ДІЇ, а не
+            # властивість джерела. Для IMAP дефолт fetchmail — брати
+            # лише UNSEEN, а після забирання ставити Seen; саме це й
+            # робить повторний прохід ідемпотентним. `--all` цей
+            # механізм знімає, тож при `keep` другий запуск принесе ту
+            # саму пошту вдруге — стану, який би це стримав, для IMAP
+            # немає (idfile веде UID лише для POP3).
+            if ($all) {
+                push @ex, '--all';
+                say STDERR "mailctl: --all бере ВСЮ пошту, не лише "
+                         . "непрочитану" . ($s->{delete} ? '' : ", а при "
+                         . "keep повторний запуск принесе її ВДРУГЕ — "
+                         . "це для разового перенесення історії")
+                    if $sub eq 'run';
+            }
+            if (fetch_run_one($g, $label, $s, $c, $mode, @ex)) { $ok++ }
+            else {
+                $bad++;
+                say STDERR "mailctl: [$g] $label — НЕ ВДАЛОСЬ. Найчастіші ",
+                           "причини: образ не зібраний (./mailctl build), ",
+                           "чужий пароль відкликано або змінено, сервер ",
+                           "відмовив у TLS, джерело недосяжне.";
+                say STDERR "mailctl: рядок 'CommonName mismatch: X != ",
+                           "$s->{host}' вище означає, що сертифікат на ",
+                           "інше ім'я — ./mailctl fetch set $g $label --cert-name=X, ",
+                           "а не --no-certcheck."
+                    unless length($s->{certname} // '');
+                # Друга за частотою, і вона ВИДНА лише після того, як перша зникла: ім'я
+                # звіряється при Certificate, а ключ узгоджується кроком пізніше, тож
+                # mismatch ховає `dh key too small` за собою.
+                say STDERR "mailctl: рядок 'dh key too small' вище — ",
+                           "сервер пропонує короткий Diffie-Hellman. ",
+                           "./mailctl fetch set $g $label --ciphers='DEFAULT:!DH': це ",
+                           "лишає ECDHE, тобто вибір кращого шифру, а не ",
+                           "послаблення."
+                    unless length($s->{ciphers} // '');
+            }
+        }
+        say '';
+        say "готово: $ok, збоїв: $bad";
+        exit 1 if $bad;
+        return;
+    }
+
+    if ($sub eq 'status') {
+        my @gs = @args ? (need_group(@args)) : list_groups_ready();
+        for my $g (@gs) {
+            my $srcs = fetch_load($g);
+            next unless %$srcs;
+            my $c  = validate($g);
+            my $ok = fetch_last_ok($c);
+            say "[$g]";
+            for my $lbl (sort keys %$srcs) {
+                my $t = $ok->{$lbl};
+                printf "  %-12s %s\n", $lbl,
+                       (defined $t ? "останній успішний прохід: $t"
+                                   : 'УСПІШНИХ ПРОХОДІВ НЕ БУЛО');
+            }
+        }
+        return;
+    }
+
+    die_msg "fetch: невідома підкоманда '$sub'. Є list, add, set, del, ",
+            "test, run, status";
 }
 
 sub cmd_policy {
@@ -8788,20 +9501,27 @@ collect() {
 }
 [ -n "$act" ] && collect 0 "$act" ""
 doveadm mailbox list -u "$u" 2>/dev/null | sed 's|^|M/|'
-[ -f "$home/sieve/.active.log" ] && tail -20 "$home/sieve/.active.log" | sed 's|^|G/|'
+if [ -f "$home/sieve/.active.log" ]; then
+    # Дата файла, бо в рядках ПОМИЛОК Pigeonhole дати не ставить:
+    # мітка часу є лише в `started log at` при створенні файла. Без
+    # неї давно виправлена помилка читається як поточна причина.
+    stat -c 'L|%y' "$home/sieve/.active.log" 2>/dev/null | cut -c1-21
+    tail -20 "$home/sieve/.active.log" | sed 's|^|G/|'
+fi
 exit 0
 SH
     my $out = capture_quiet('docker', 'exec', $dc, 'sh', '-c', $sh, 'sh',
                             "$l\@$d");
     defined $out or die_msg "не вдалось опитати dovecot для $l\@$d";
 
-    my (@scripts, @lines, %box, @log, $home);
+    my (@scripts, @lines, %box, @log, $home, $logts);
     for my $r (split /\n/, $out) {
         if    ($r =~ m{^H\|(.*)$})        { $home = $1 }
         elsif ($r =~ m{^S\|(.)\|(.*)$})   { push @scripts, [ $1, $2 ] }
         elsif ($r =~ m{^B/([^/]*)/(.*)$}) { push @lines, [ $1, $2 ] }
         elsif ($r =~ m{^M/(.*)$})         { $box{$1} = 1 }
         elsif ($r =~ m{^G/(.*)$})         { push @log, $1 }
+        elsif ($r =~ m{^L\|(.*)$})        { $logts = $1 }
     }
 
     say "── sieve: $l\@$d ──";
@@ -8889,11 +9609,70 @@ SH
     }
     else { say '  fileinto у скриптах немає' }
 
+    # ── `header :is` на АДРЕСНОМУ заголовку ──
+    # Редактор Roundcube на вибір «Кому» генерує `header :is "to"`, а `:is`
+    # вимагає рівності ЦІЛОГО значення заголовка. Клієнти шлють
+    # `To: Ім'я <адреса>`, тож правило мовчки не збігається.
+    my %addr_hdr = map { $_ => 1 } qw(
+        to cc bcc from sender reply-to return-path
+        resent-to resent-cc resent-from resent-sender
+    );
+    my (%script_body, @weak);
+    for my $r (@lines) {
+        # Рядок-коментар викинути: Roundcube пише `# rule:[…]`, і
+        # закоментований тест давав би хибну тривогу. `#` УСЕРЕДИНІ
+        # рядка не чіпаємо — він буває в іменах тек.
+        next if $r->[1] =~ /^\s*#/;
+        $script_body{ $r->[0] } .= $r->[1] . ' ';
+    }
+    for my $sc (sort keys %script_body) {
+        my $t = $script_body{$sc};
+        while ($t =~ /\bheader\b((?:\s+:comparator\s+"[^"]*"|\s+:[\w-]+)*)\s*(\[[^\]]*\]|"[^"]*")\s*(\[[^\]]*\]|"[^"]*")?/g) {
+            my ($flags, $hdr, $val) = ($1 // '', $2, $3 // '');
+            next unless $flags =~ /:is\b/;
+            # Значення показуємо разом із заголовком: без нього у
+            # скрипті на сім правил рядок «header :is \"to\"» не каже,
+            # ЯКЕ з них лагодити — усі згортаються в один.
+            $val = substr($val, 0, 48) . '…' if length $val > 49;
+            for my $h ($hdr =~ /"([^"]+)"/g) {
+                push @weak, [ $sc, lc $h, $val ] if $addr_hdr{ lc $h };
+            }
+        }
+    }
+    if (@weak) {
+        my %seen;
+        @weak = grep { !$seen{"$_->[0]|$_->[1]|$_->[2]"}++ } @weak;
+        say '';
+        say '  УВАГА: `header :is` на АДРЕСНОМУ заголовку:';
+        say '    ', pad($_->[0], 14), " header :is \"$_->[1]\" $_->[2]"
+            for @weak;
+        say '  `:is` вимагає рівності ЦІЛОГО значення заголовка, а';
+        say '  клієнти шлють `To: Ім\'я <адреса>` — тобто правило не';
+        say '  збігається й лист іде в INBOX, без жодного сліду в лозі.';
+        say '  Потрібен `address :is`: він порівнює саме адресну';
+        say '  частину (`:contains` теж спрацює, але зматчить і чужу';
+        say '  адресу, що містить цю як підрядок).';
+        say '  Редактор Roundcube дає `header` на вибір «Кому», тож';
+        say '  правило виходить зламаним із дефолтних кнопок — і працює,';
+        say '  доки відправники не підписуються іменем.';
+    }
+
     say '';
     if (@log) {
         say '  ~/sieve/.active.log (останні рядки) — саме тут Pigeonhole';
         say '  пише, ЧОМУ правило не спрацювало:';
         say "    $_" for @log;
+        # Лог НАКОПИЧУВАЛЬНИЙ, а дата стоїть лише в рядку `started log at` при
+        # створенні. Без дати файла давно виправлена помилка читається як
+        # поточна причина.
+        if (defined $logts && length $logts) {
+            say '';
+            say "  Файл востаннє писався: $logts";
+            say '  Лог накопичувальний, і дати в рядках помилок Pigeonhole';
+            say '  НЕ ставить (вона є лише в `started log at`). Отже рядок';
+            say '  вище може описувати давно виправлену проблему — свіжість';
+            say '  судити за датою файла, не за наявністю рядка.';
+        }
     }
     else {
         say '  ~/sieve/.active.log порожній або відсутній — помилок';
@@ -9677,7 +10456,13 @@ my %cmd = (
             or exit 1;
     },
     ps => sub {
-        @_ ? compose_group($_[0], 'ps') : run_or_die('docker', 'ps');
+        # Прапорець — не група: інакше `ps -a` шукало б групу «-a» і
+        # скаржилось не на те (той самий дефект, що був у
+        # `report --tsv <група>`).
+        my @flags = grep {  /^-/ } @_;
+        my @rest  = grep { !/^-/ } @_;
+        return compose_group($rest[0], 'ps', @flags) if @rest;
+        cmd_ps(@flags);
     },
     logs      => sub { my $g = need_group(@_); cmd_logs($g, @_[1 .. $#_]) },
     debug     => sub { cmd_debug(@_) },
@@ -9770,6 +10555,12 @@ my %cmd = (
         my $sub = shift // die_msg
             'generic list|add|del|test <group> ...';
         cmd_generic($sub, @_);
+    },
+    fetch     => sub {
+        my $sub = shift // '';
+        length $sub or die_msg 'fetch: вкажи підкоманду — list, add, set, '
+                             . 'del, test, run, status';
+        cmd_fetch($sub, @_);
     },
 
     proxy => sub {

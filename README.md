@@ -556,6 +556,59 @@ refuse their mail. Rewrite the address on the way out:
 ./mailctl generic add example.org @node.lan node@example.org
 ```
 
+### Fetching mail from another server
+
+If a mailbox is left on an old or a third-party server, the stack can
+collect its mail. The messages enter through SMTP like any other mail, so
+they pass the virus scanner, the spam filter, your rules and the quota.
+
+```bash
+./mailctl fetch add  example.org old --host=imap.example.net \
+    --user=bob@example.net --to=bob@example.org
+./mailctl fetch test example.org old    # checks login and TLS, takes nothing
+./mailctl fetch run  example.org old
+./mailctl fetch status example.org
+```
+
+`old` is a name of your choice. The password is asked for or read from
+standard input, and is kept in `groups/<group>/fetch.json` (mode 600, not
+in git). The default is IMAP with STARTTLS. Other options:
+
+| Option | Meaning |
+|---|---|
+| `--proto=POP3` | POP3 instead of IMAP |
+| `--ssl=wrapper` | TLS from the first byte (ports 993, 995) |
+| `--folder=NAME` | another IMAP folder instead of `INBOX` |
+| `--with-delete` | delete a message from the source once it is delivered |
+| `--cert-name=NAME` | the name in the certificate, if it differs from `--host`; common on shared hosting |
+| `--ciphers='DEFAULT:!DH'` | for old servers that fail with `dh key too small` |
+
+Change one option later with `fetch set`; it does not ask for the
+password.
+
+What to expect:
+
+- **Only unread mail is taken from IMAP**, and it is then marked as read.
+  For a mailbox with years of read mail, run `fetch run … --all` **once**:
+  without `--with-delete`, a second `--all` brings everything again.
+- **What the stack refuses stays on the source.** A message with a virus is
+  not delivered and is tried again on every run.
+- **The spam filter sees the source server as the sender** and checks SPF
+  against it. Put the address of that server into `SA_TRUSTED_NETWORKS`
+  and reload `spamassassin`.
+- **Sieve rules** on the original recipient must look at the `To:` header,
+  because the envelope already names your mailbox:
+  `address :is "to" "bob@example.net"`.
+
+Run it from a timer, for example in cron:
+
+```cron
+*/15 * * * *  cd /opt/Docker-Mail-Stack-Public && ./mailctl fetch run example.org
+```
+
+`health` reports a failure when a source has had no successful run for a
+week. Usually the password was changed or revoked on the other side.
+
 ### Aggregate DMARC reports
 
 Reading reports about your own domains needs nothing but the `rua=`
@@ -588,6 +641,7 @@ Everything about a group is in `groups/<group>/group.env`, and
 | `GREYLIST` | delay the first message from an unknown sender | `yes` |
 | `SPAM_TO_JUNK` | file spam into Junk for everyone | `no` |
 | `SA_DNSBL` | use DNS blocklists | `yes` |
+| `SA_TRUSTED_NETWORKS` | servers you [fetch](#fetching-mail-from-another-server) mail from, trusted in `Received` headers | none |
 | `RECIPIENT_LIMIT` | recipients in one message | 25 |
 | `QUOTA_DEFAULT` | mailbox limit in MiB, 0 = none | 0 |
 | `VIRTUAL_ALL` | "All Mail" folder | `no` |

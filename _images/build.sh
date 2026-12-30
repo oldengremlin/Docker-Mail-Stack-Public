@@ -64,7 +64,8 @@ if (cd "$probe" && hd_guard */*.sh) >/dev/null 2>&1; then
 fi
 rm -rf "$probe"; trap - EXIT
 
-for svc in postfix dovecot postgrey opendkim opendmarc spamassassin clamav certbot; do
+for svc in postfix dovecot postgrey opendkim opendmarc spamassassin clamav \
+           certbot fetchmail; do
     echo "==> building mail/${svc}:${TAG}"
     docker build -t "mail/${svc}:${TAG}" "./${svc}"
 done

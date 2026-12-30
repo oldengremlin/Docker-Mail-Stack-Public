@@ -22,6 +22,8 @@ _images/clamav/Dockerfile
 _images/clamav/entrypoint.sh
 _images/dovecot/Dockerfile
 _images/dovecot/entrypoint.sh
+_images/fetchmail/Dockerfile
+_images/fetchmail/entrypoint.sh
 _images/opendkim/Dockerfile
 _images/opendkim/entrypoint.sh
 _images/opendmarc/Dockerfile
