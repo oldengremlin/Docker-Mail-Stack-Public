@@ -233,6 +233,11 @@ services:
       <<: *tz
       GREYLIST_DELAY: ${GREYLIST_DELAY:-20}
       GREYLIST_MAX_AGE: ${GREYLIST_MAX_AGE:-60}
+      # Своя internal-мережа йде у whitelist клієнтів: звідти пошту
+      # подаємо МИ САМІ (`mailctl fetch` інжектує забране на :25), і
+      # greylisting на такому потоці — затримка без відсіву, бо
+      # повторює наш же фетчер, а не ботнет.
+      INTERNAL_PREFIX: ${INTERNAL_PREFIX}
     volumes:
       - postgrey-db:/var/lib/postgrey
       # Пакетні whitelist-и НЕ чіпаємо; свої додавання — у *.local
@@ -364,6 +369,12 @@ services:
       # чий резолвер бачить контейнер (свій рекурсивний чи публічний),
       # а це властивість хоста. Деталі — у _configs/spamassassin/local.cf.
       SA_DNSBL: ${SA_DNSBL:-yes}
+      # Чужі вузли, яким віримо в ланцюгу Received. Потрібно там, де
+      # пошту нам подає НЕ відправник, а посередник — `mailctl fetch`
+      # інжектує забране з чужої скриньки, і без цього SpamAssassin
+      # спиняється на ньому як на останньому недовіреному вузлі.
+      # Порожнє (дефолт) не міняє поведінки жодної групи.
+      SA_TRUSTED_NETWORKS: ${SA_TRUSTED_NETWORKS:-}
       # Потрібен для --allowed-ips у spamd: донавчання приходить від Dovecot,
       # а він у netns постфікса (${INTERNAL_PREFIX}.10), тобто для spamd це НЕ
       # loopback.
